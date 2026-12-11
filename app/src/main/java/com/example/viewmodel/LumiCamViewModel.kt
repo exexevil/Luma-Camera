@@ -1,6 +1,7 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.camera.view.PreviewView
@@ -11,11 +12,14 @@ import androidx.lifecycle.viewModelScope
 import com.example.camera.CameraEngine
 import com.example.camera.ImageProcessor
 import com.example.camera.SoundHapticsHelper
+import com.example.data.AudioRepository
+import com.example.data.MediaDeleteResult
 import com.example.data.MediaRepository
 import com.example.data.SettingsRepository
 import com.example.model.AnimeStickerKind
 import com.example.model.AppSection
 import com.example.model.AspectRatioOption
+import com.example.model.AudioTrack
 import com.example.model.CaptureMode
 import com.example.model.CreativeState
 import com.example.model.CropAspect
@@ -25,20 +29,24 @@ import com.example.model.GalleryMediaItem
 import com.example.model.GridType
 import com.example.model.MascotMood
 import com.example.model.MediaExifInfo
+import com.example.model.MusicPlayerUiState
 import com.example.model.PhotoEditState
 import com.example.model.PlacedSticker
 import com.example.model.PlacedTextOverlay
 import com.example.model.ProManualState
 import com.example.model.TimerOption
 import com.example.model.UserSettings
-import com.example.model.WhiteBalanceMode
+import com.example.music.MusicPlayerController
+import com.example.permissions.PermissionHelper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -76,12 +84,22 @@ data class CameraHudUiState(
     val isToastError: Boolean = false
 )
 
+@OptIn(FlowPreview::class)
 class LumiCamViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsRepo = SettingsRepository(application)
     private val mediaRepo = MediaRepository(application)
+    private val audioRepo = AudioRepository(application)
     private val soundHaptics = SoundHapticsHelper(application)
     val cameraEngine = CameraEngine(application, mediaRepo, viewModelScope)
+
+    private val musicController = MusicPlayerController(
+        context = application,
+        audioRepository = audioRepo,
+        scope = viewModelScope,
+        onStatusMessage = { msg, isErr -> showToast(msg, isErr) }
+    )
+    val musicState: StateFlow<MusicPlayerUiState> = musicController.state
 
     val settings: StateFlow<UserSettings> = settingsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, UserSettings())
@@ -104,8 +122,14 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
     private val _galleryItems = MutableStateFlow<List<GalleryMediaItem>>(emptyList())
     val galleryItems: StateFlow<List<GalleryMediaItem>> = _galleryItems.asStateFlow()
 
+    private val _isGalleryLoading = MutableStateFlow(false)
+    val isGalleryLoading: StateFlow<Boolean> = _isGalleryLoading.asStateFlow()
+
     private val _pendingDeleteItem = MutableStateFlow<GalleryMediaItem?>(null)
     val pendingDeleteItem: StateFlow<GalleryMediaItem?> = _pendingDeleteItem.asStateFlow()
+
+    private val _pendingDeleteConfirmSender = MutableStateFlow<IntentSender?>(null)
+    val pendingDeleteConfirmSender: StateFlow<IntentSender?> = _pendingDeleteConfirmSender.asStateFlow()
 
     private val _viewerStartIndex = MutableStateFlow<Int?>(null)
     val viewerStartIndex: StateFlow<Int?> = _viewerStartIndex.asStateFlow()
@@ -144,6 +168,13 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
                     setTemporaryMood(MascotMood.WAVING, durationMs = 2400L)
                 }
             }
+        }
+        viewModelScope.launch {
+            mediaRepo.observeMediaStoreChanges()
+                .debounce(400L)
+                .collect {
+                    refreshGallery()
+                }
         }
         cameraEngine.onPreviewTapNormalized = { nx, ny, vx, vy ->
             onPreviewTap(Offset(nx, ny), vx, vy)
@@ -227,6 +258,12 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
         }
         if (section == AppSection.GALLERY) {
             refreshGallery()
+        }
+        if (section == AppSection.MUSIC) {
+            if (PermissionHelper.hasMusicAudioPermission(getApplication())) {
+                musicController.ensureConnected()
+                musicController.refreshTracks()
+            }
         }
     }
 
@@ -722,7 +759,8 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
     // Gallery, Favorites, Undo Deletion & Photo Editor
     fun refreshGallery() {
         viewModelScope.launch {
-            val loaded = mediaRepo.loadCapturedMedia()
+            _isGalleryLoading.value = true
+            val loaded = mediaRepo.loadAllAccessibleMedia()
             val pending = _pendingDeleteItem.value
             _galleryItems.value = if (pending != null) {
                 loaded.filterNot { it.uri == pending.uri }
@@ -730,8 +768,11 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
                 loaded
             }
             _hudState.update { it.copy(lastCapturedUri = loaded.firstOrNull()?.uri) }
+            _isGalleryLoading.value = false
         }
     }
+
+    suspend fun loadVideoThumbnail(uri: Uri): Bitmap? = mediaRepo.loadVideoThumbnail(uri)
 
     fun toggleFavorite(item: GalleryMediaItem) {
         soundHaptics.playTick(settings.value.hapticFeedbackEnabled)
@@ -741,19 +782,6 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
                 soundHaptics.playCuteChime(settings.value.soundEffectsEnabled, 1174.6)
             }
         }
-    }
-
-    fun importPickedPhoto(uri: Uri) {
-        val imported = GalleryMediaItem(
-            id = System.currentTimeMillis(),
-            uri = uri,
-            displayName = "Imported Photo",
-            isVideo = false,
-            dateAddedSec = System.currentTimeMillis() / 1000L,
-            isImported = true
-        )
-        _galleryItems.update { listOf(imported) + it }
-        openEditorForUri(uri)
     }
 
     fun openMediaViewer(index: Int) {
@@ -774,10 +802,9 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
 
     fun requestDeleteWithUndo(item: GalleryMediaItem) {
         soundHaptics.playTick(settings.value.hapticFeedbackEnabled)
-        // Commit previous pending delete immediately if any
         _pendingDeleteItem.value?.let { prev ->
             deleteCommitJob?.cancel()
-            viewModelScope.launch { mediaRepo.deleteMedia(prev.uri) }
+            viewModelScope.launch { commitDeleteNow(prev) }
         }
         _pendingDeleteItem.value = item
         _galleryItems.update { list -> list.filterNot { it.uri == item.uri } }
@@ -788,10 +815,36 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
             val toCommit = _pendingDeleteItem.value
             if (toCommit != null && toCommit.uri == item.uri) {
                 if (!item.isImported) {
-                    mediaRepo.deleteMedia(item.uri)
+                    commitDeleteNow(item)
                 }
                 _pendingDeleteItem.value = null
             }
+        }
+    }
+
+    private suspend fun commitDeleteNow(item: GalleryMediaItem) {
+        when (val result = mediaRepo.deleteMedia(item.uri)) {
+            is MediaDeleteResult.Deleted -> Unit
+            is MediaDeleteResult.RequiresConfirmation -> {
+                // Restore temporarily until system prompt confirms deletion
+                _galleryItems.update { list ->
+                    (listOf(item) + list).distinctBy { it.uri }.sortedByDescending { it.dateAddedSec }
+                }
+                _pendingDeleteConfirmSender.value = result.intentSender
+            }
+            is MediaDeleteResult.Failed -> {
+                _galleryItems.update { list ->
+                    (listOf(item) + list).distinctBy { it.uri }.sortedByDescending { it.dateAddedSec }
+                }
+                showToast("Unable to delete this item", isError = true)
+            }
+        }
+    }
+
+    fun onSystemDeleteConfirmationHandled(confirmed: Boolean) {
+        _pendingDeleteConfirmSender.value = null
+        if (confirmed) {
+            refreshGallery()
         }
     }
 
@@ -799,7 +852,9 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
         deleteCommitJob?.cancel()
         val restored = _pendingDeleteItem.value ?: return
         _pendingDeleteItem.value = null
-        _galleryItems.update { list -> (listOf(restored) + list).sortedByDescending { it.dateAddedSec } }
+        _galleryItems.update { list ->
+            (listOf(restored) + list).distinctBy { it.uri }.sortedByDescending { it.dateAddedSec }
+        }
         soundHaptics.playCuteChime(settings.value.soundEffectsEnabled, 987.7)
         showToast("Restored to Gallery ♡")
     }
@@ -922,6 +977,56 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // Offline Music Player Actions
+    fun ensureMusicControllerConnected() {
+        musicController.ensureConnected()
+    }
+
+    fun refreshMusicLibrary() {
+        musicController.refreshTracks()
+    }
+
+    suspend fun loadTrackEmbeddedArt(track: AudioTrack): Bitmap? =
+        musicController.loadEmbeddedArtFallback(track)
+
+    fun updateMusicSearchQuery(query: String) {
+        musicController.updateSearchQuery(query)
+    }
+
+    fun playMusicTrack(track: AudioTrack) {
+        soundHaptics.playTick(settings.value.hapticFeedbackEnabled)
+        musicController.playTrack(track)
+    }
+
+    fun toggleMusicPlayPause() {
+        soundHaptics.playTick(settings.value.hapticFeedbackEnabled)
+        musicController.togglePlayPause()
+    }
+
+    fun skipMusicNext() {
+        soundHaptics.playTick(settings.value.hapticFeedbackEnabled)
+        musicController.skipNext()
+    }
+
+    fun skipMusicPrevious() {
+        soundHaptics.playTick(settings.value.hapticFeedbackEnabled)
+        musicController.skipPrevious()
+    }
+
+    fun seekMusicTo(positionMs: Long) {
+        musicController.seekTo(positionMs)
+    }
+
+    fun toggleMusicShuffle() {
+        soundHaptics.playTick(settings.value.hapticFeedbackEnabled)
+        musicController.toggleShuffle()
+    }
+
+    fun cycleMusicRepeat() {
+        soundHaptics.playTick(settings.value.hapticFeedbackEnabled)
+        musicController.cycleRepeatMode()
+    }
+
     fun updateSettings(transform: (UserSettings) -> UserSettings) {
         viewModelScope.launch {
             settingsRepo.updateSettings(transform)
@@ -939,6 +1044,7 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         super.onCleared()
         cameraEngine.shutdown()
+        musicController.release()
         soundHaptics.release()
     }
 }

@@ -1,36 +1,64 @@
 package com.example.data
 
 import android.Manifest
+import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.IntentSender
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.location.Location
 import android.location.LocationManager
 import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
+import android.util.LruCache
+import android.util.Size
 import androidx.core.content.ContextCompat
 import com.example.model.GalleryMediaItem
 import com.example.model.MediaExifInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+sealed class MediaDeleteResult {
+    data object Deleted : MediaDeleteResult()
+    data class RequiresConfirmation(val intentSender: IntentSender) : MediaDeleteResult()
+    data object Failed : MediaDeleteResult()
+}
+
 class MediaRepository(private val context: Context) {
 
-    suspend fun loadCapturedMedia(): List<GalleryMediaItem> = withContext(Dispatchers.IO) {
+    private val videoThumbnailCache = object : LruCache<String, Bitmap>(48) {}
+
+    /**
+     * Automatically loads all accessible images and videos from MediaStore,
+     * sorted newest first by DATE_ADDED.
+     */
+    suspend fun loadAllAccessibleMedia(): List<GalleryMediaItem> = withContext(Dispatchers.IO) {
         val items = mutableListOf<GalleryMediaItem>()
         val resolver = context.contentResolver
 
-        // Query app-created photos in MediaStore (no broad storage permission needed on API 29+)
+        val pendingSelection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            "${MediaStore.MediaColumns.IS_PENDING} = 0"
+        } else {
+            null
+        }
+
         val imageProjection = arrayOf(
             MediaStore.Images.Media._ID,
             MediaStore.Images.Media.DISPLAY_NAME,
@@ -39,14 +67,12 @@ class MediaRepository(private val context: Context) {
             MediaStore.Images.Media.HEIGHT,
             MediaStore.Images.Media.SIZE
         )
-        val imageSelection = "${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?"
-        val imageArgs = arrayOf("LumiCam_%")
         runCatching {
             resolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 imageProjection,
-                imageSelection,
-                imageArgs,
+                pendingSelection,
+                null,
                 "${MediaStore.Images.Media.DATE_ADDED} DESC"
             )?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
@@ -61,7 +87,7 @@ class MediaRepository(private val context: Context) {
                     items += GalleryMediaItem(
                         id = id,
                         uri = uri,
-                        displayName = cursor.getString(nameCol) ?: "LumiCam Photo",
+                        displayName = cursor.getString(nameCol) ?: "Photo",
                         isVideo = false,
                         dateAddedSec = cursor.getLong(dateCol),
                         width = cursor.getInt(wCol),
@@ -72,7 +98,6 @@ class MediaRepository(private val context: Context) {
             }
         }
 
-        // Query app-created videos in MediaStore
         val videoProjection = arrayOf(
             MediaStore.Video.Media._ID,
             MediaStore.Video.Media.DISPLAY_NAME,
@@ -82,14 +107,12 @@ class MediaRepository(private val context: Context) {
             MediaStore.Video.Media.HEIGHT,
             MediaStore.Video.Media.SIZE
         )
-        val videoSelection = "${MediaStore.Video.Media.DISPLAY_NAME} LIKE ?"
-        val videoArgs = arrayOf("LumiCam_%")
         runCatching {
             resolver.query(
                 MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                 videoProjection,
-                videoSelection,
-                videoArgs,
+                pendingSelection,
+                null,
                 "${MediaStore.Video.Media.DATE_ADDED} DESC"
             )?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
@@ -105,7 +128,7 @@ class MediaRepository(private val context: Context) {
                     items += GalleryMediaItem(
                         id = -id,
                         uri = uri,
-                        displayName = cursor.getString(nameCol) ?: "LumiCam Video",
+                        displayName = cursor.getString(nameCol) ?: "Video",
                         isVideo = true,
                         dateAddedSec = cursor.getLong(dateCol),
                         durationMs = cursor.getLong(durCol),
@@ -117,7 +140,70 @@ class MediaRepository(private val context: Context) {
             }
         }
 
-        items.sortedByDescending { it.dateAddedSec }
+        items.sortedWith(
+            compareByDescending<GalleryMediaItem> { it.dateAddedSec }
+                .thenByDescending { kotlin.math.abs(it.id) }
+        )
+    }
+
+    /**
+     * Emits whenever MediaStore image or video collections change externally or internally.
+     */
+    fun observeMediaStoreChanges(): Flow<Unit> = callbackFlow {
+        val handler = Handler(Looper.getMainLooper())
+        val observer = object : ContentObserver(handler) {
+            override fun onChange(selfChange: Boolean) {
+                trySend(Unit)
+            }
+        }
+        val resolver = context.contentResolver
+        runCatching {
+            resolver.registerContentObserver(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                true,
+                observer
+            )
+            resolver.registerContentObserver(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                true,
+                observer
+            )
+        }
+        awaitClose {
+            runCatching { resolver.unregisterContentObserver(observer) }
+        }
+    }
+
+    suspend fun loadVideoThumbnail(uri: Uri): Bitmap? = withContext(Dispatchers.IO) {
+        val key = uri.toString()
+        videoThumbnailCache.get(key)?.let { cached ->
+            if (!cached.isRecycled) return@withContext cached
+        }
+
+        val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                context.contentResolver.loadThumbnail(uri, Size(360, 360), null)
+            }.getOrNull()
+        } else {
+            null
+        } ?: runCatching {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(context, uri)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 360, 360)
+                } else {
+                    retriever.getFrameAtTime(0L)
+                }
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }.getOrNull()
+
+        if (bitmap != null && !bitmap.isRecycled) {
+            videoThumbnailCache.put(key, bitmap)
+        }
+        bitmap
     }
 
     suspend fun saveBitmapToGallery(
@@ -236,10 +322,25 @@ class MediaRepository(private val context: Context) {
             }
         }
 
-    suspend fun deleteMedia(uri: Uri): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
-            context.contentResolver.delete(uri, null, null) > 0
-        }.getOrDefault(false)
+    suspend fun deleteMedia(uri: Uri): MediaDeleteResult = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        try {
+            val deleted = resolver.delete(uri, null, null) > 0
+            if (deleted) MediaDeleteResult.Deleted else MediaDeleteResult.Failed
+        } catch (e: SecurityException) {
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                    val pi = MediaStore.createDeleteRequest(resolver, listOf(uri))
+                    MediaDeleteResult.RequiresConfirmation(pi.intentSender)
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && e is RecoverableSecurityException -> {
+                    MediaDeleteResult.RequiresConfirmation(e.userAction.actionIntent.intentSender)
+                }
+                else -> MediaDeleteResult.Failed
+            }
+        } catch (_: Exception) {
+            MediaDeleteResult.Failed
+        }
     }
 
     suspend fun loadBitmapForEditing(uri: Uri, maxDim: Int = 2048): Bitmap? = withContext(Dispatchers.IO) {

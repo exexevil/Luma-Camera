@@ -44,11 +44,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tune
@@ -443,18 +445,18 @@ fun FloatingGlassBottomNav(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 10.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         LiquidGlassSurface(
             modifier = Modifier
-                .widthIn(max = 560.dp)
+                .widthIn(max = 600.dp)
                 .fillMaxWidth(),
             shape = RoundedCornerShape(30.dp),
             elevated = true,
             accentGlow = true,
             enable3DTilt = false,
-            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
         ) {
             BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                 val tabWidth = maxWidth / sections.size
@@ -492,7 +494,7 @@ fun FloatingGlassBottomNav(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(bottom = 3.dp)
-                            .width(24.dp)
+                            .width(22.dp)
                             .height(3.dp)
                             .clip(CircleShape)
                             .background(palette.primaryAccent)
@@ -511,6 +513,7 @@ fun FloatingGlassBottomNav(
                             AppSection.PRO -> if (selected) Icons.Filled.Tune else Icons.Outlined.Tune
                             AppSection.FILTERS -> if (selected) Icons.Filled.AutoAwesome else Icons.Outlined.AutoAwesome
                             AppSection.GALLERY -> if (selected) Icons.Filled.PhotoLibrary else Icons.Outlined.PhotoLibrary
+                            AppSection.MUSIC -> if (selected) Icons.Filled.MusicNote else Icons.Outlined.MusicNote
                             AppSection.SETTINGS -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
                         }
                         val scale by animateFloatAsState(
@@ -533,7 +536,7 @@ fun FloatingGlassBottomNav(
                                 )
                                 .testTag("nav_${section.route}")
                                 .semantics(mergeDescendants = true) {}
-                                .padding(vertical = 6.dp, horizontal = 4.dp),
+                                .padding(vertical = 6.dp, horizontal = 2.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Column(
@@ -545,16 +548,17 @@ fun FloatingGlassBottomNav(
                                     imageVector = icon,
                                     contentDescription = section.label,
                                     tint = if (selected) palette.primaryAccent else palette.textSecondary,
-                                    modifier = Modifier.size(21.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
                                 Text(
                                     text = section.label,
                                     style = MaterialTheme.typography.labelSmall.copy(
-                                        fontSize = 10.sp,
+                                        fontSize = 9.sp,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                                     ),
                                     color = if (selected) palette.textPrimary else palette.textSecondary,
                                     maxLines = 1,
+                                    softWrap = false,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }

@@ -1,20 +1,14 @@
 package com.example.ui.screens
 
-import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
-import android.media.MediaMetadataRetriever
-import android.net.Uri
 import android.widget.MediaController
 import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.DisposableEffect
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -57,24 +51,28 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayCircleFilled
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -101,26 +99,27 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
 import com.example.model.GalleryMediaItem
 import com.example.model.MediaExifInfo
+import com.example.permissions.GalleryAccessLevel
+import com.example.permissions.PermissionHelper
 import com.example.ui.components.AnimeParticleLayer
 import com.example.ui.components.LiquidGlassBackground
 import com.example.ui.components.LiquidGlassChip
 import com.example.ui.components.LiquidGlassIconButton
 import com.example.ui.components.LiquidGlassSurface
-import com.example.permissions.PermissionHelper
-import com.example.permissions.PermissionStatus
 import com.example.ui.theme.LocalLiquidGlassPalette
 import com.example.viewmodel.LumiCamViewModel
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -131,10 +130,13 @@ fun GalleryScreen(
 ) {
     val palette = LocalLiquidGlassPalette.current
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val items by viewModel.galleryItems.collectAsStateWithLifecycle()
+    val isLoading by viewModel.isGalleryLoading.collectAsStateWithLifecycle()
     val favoriteUris by viewModel.favoriteUris.collectAsStateWithLifecycle()
     val pendingDeleteItem by viewModel.pendingDeleteItem.collectAsStateWithLifecycle()
+    val pendingDeleteConfirmSender by viewModel.pendingDeleteConfirmSender.collectAsStateWithLifecycle()
     val viewerIndex by viewModel.viewerStartIndex.collectAsStateWithLifecycle()
     val activeExif by viewModel.activeExif.collectAsStateWithLifecycle()
 
@@ -148,26 +150,37 @@ fun GalleryScreen(
         }
     }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var legacyStorageStatus by remember {
-        mutableStateOf(
-            if (PermissionHelper.requiresLegacyStoragePermission()) {
-                PermissionHelper.getStatus(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)
-            } else {
-                PermissionStatus.GRANTED
-            }
-        )
+    var accessLevel by remember {
+        mutableStateOf(PermissionHelper.getGalleryAccessLevel(context))
     }
 
-    val legacyStorageLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        legacyStorageStatus = PermissionHelper.onPermissionResult(
-            context,
-            Manifest.permission.WRITE_EXTERNAL_STORAGE,
-            granted
-        )
-        if (granted) {
+    val galleryPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        accessLevel = PermissionHelper.onGalleryPermissionsResult(context, results)
+        if (accessLevel == GalleryAccessLevel.FULL || accessLevel == GalleryAccessLevel.PARTIAL) {
+            viewModel.refreshGallery()
+        }
+    }
+
+    val deleteConfirmLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onSystemDeleteConfirmationHandled(result.resultCode == Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(pendingDeleteConfirmSender) {
+        val sender = pendingDeleteConfirmSender ?: return@LaunchedEffect
+        deleteConfirmLauncher.launch(IntentSenderRequest.Builder(sender).build())
+    }
+
+    LaunchedEffect(accessLevel) {
+        if (accessLevel == GalleryAccessLevel.NEEDS_REQUEST &&
+            !PermissionHelper.wasGalleryAskedBefore(context)
+        ) {
+            PermissionHelper.markGalleryRequestLaunched(context)
+            galleryPermissionLauncher.launch(PermissionHelper.galleryPermissionsForSdk())
+        } else if (accessLevel == GalleryAccessLevel.FULL || accessLevel == GalleryAccessLevel.PARTIAL) {
             viewModel.refreshGallery()
         }
     }
@@ -175,25 +188,15 @@ fun GalleryScreen(
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                if (PermissionHelper.requiresLegacyStoragePermission()) {
-                    legacyStorageStatus = PermissionHelper.getStatus(
-                        context,
-                        Manifest.permission.WRITE_EXTERNAL_STORAGE
-                    )
+                val updated = PermissionHelper.getGalleryAccessLevel(context)
+                accessLevel = updated
+                if (updated == GalleryAccessLevel.FULL || updated == GalleryAccessLevel.PARTIAL) {
+                    viewModel.refreshGallery()
                 }
-                viewModel.refreshGallery()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            viewModel.importPickedPhoto(uri)
-        }
     }
 
     LiquidGlassBackground(
@@ -230,24 +233,75 @@ fun GalleryScreen(
                         style = MaterialTheme.typography.headlineMedium,
                         color = palette.textPrimary
                     )
+                    val subtitle = when (accessLevel) {
+                        GalleryAccessLevel.PARTIAL -> "${filteredItems.size} selected items"
+                        GalleryAccessLevel.FULL -> "${filteredItems.size} photos & videos"
+                        else -> "Media permission required"
+                    }
                     Text(
-                        text = "${filteredItems.size} creations",
+                        text = subtitle,
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.textSecondary
                     )
                 }
 
-                LiquidGlassChip(
-                    label = "Import Photo",
-                    selected = true,
-                    leadingIcon = Icons.Filled.AddPhotoAlternate,
-                    onClick = {
-                        photoPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (accessLevel == GalleryAccessLevel.PARTIAL) {
+                        LiquidGlassChip(
+                            label = "Manage Access",
+                            selected = true,
+                            leadingIcon = Icons.Filled.Collections,
+                            onClick = {
+                                PermissionHelper.markGalleryRequestLaunched(context)
+                                galleryPermissionLauncher.launch(PermissionHelper.galleryPermissionsForSdk())
+                            },
+                            testTag = "gallery_manage_partial_access"
                         )
-                    },
-                    testTag = "gallery_import_photo"
-                )
+                    } else if (accessLevel == GalleryAccessLevel.FULL) {
+                        LiquidGlassIconButton(
+                            onClick = { viewModel.refreshGallery() },
+                            icon = Icons.Filled.Refresh,
+                            contentDescription = "Refresh gallery",
+                            testTag = "gallery_refresh_button"
+                        )
+                    }
+                }
+            }
+
+            if (accessLevel == GalleryAccessLevel.PARTIAL) {
+                Spacer(modifier = Modifier.height(10.dp))
+                LiquidGlassSurface(
+                    shape = RoundedCornerShape(18.dp),
+                    enable3DTilt = false,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Showing your selected photos & videos",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Select More",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.primaryAccent,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    PermissionHelper.markGalleryRequestLaunched(context)
+                                    galleryPermissionLauncher.launch(PermissionHelper.galleryPermissionsForSdk())
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -265,10 +319,11 @@ fun GalleryScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            if (PermissionHelper.requiresLegacyStoragePermission() &&
-                legacyStorageStatus != PermissionStatus.GRANTED
-            ) {
-                val isPermDenied = legacyStorageStatus == PermissionStatus.PERMANENTLY_DENIED
+            val hasMediaAccess = accessLevel == GalleryAccessLevel.FULL ||
+                accessLevel == GalleryAccessLevel.PARTIAL
+
+            if (!hasMediaAccess) {
+                val isPermDenied = accessLevel == GalleryAccessLevel.PERMANENTLY_DENIED
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -285,17 +340,27 @@ fun GalleryScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
+                            Icon(
+                                imageVector = Icons.Filled.PhotoLibrary,
+                                contentDescription = null,
+                                tint = palette.primaryAccent,
+                                modifier = Modifier.size(44.dp)
+                            )
                             Text(
-                                text = if (isPermDenied) "Storage Access Disabled" else "Enable Gallery Storage",
+                                text = if (isPermDenied) {
+                                    "Gallery Access Disabled"
+                                } else {
+                                    "Allow Gallery Media Access"
+                                },
                                 style = MaterialTheme.typography.titleLarge,
                                 color = palette.textPrimary,
                                 textAlign = TextAlign.Center
                             )
                             Text(
                                 text = if (isPermDenied) {
-                                    "Storage permission was permanently denied. Open App Settings to allow LumiCam to load saved photos and videos."
+                                    "Media permission was permanently denied. Open App Settings to allow LumiCam to load your device photos and videos."
                                 } else {
-                                    "On Android 9 and earlier, LumiCam needs storage permission to save and display your Crystal Gallery."
+                                    "Grant access to automatically scan and display your device photos and videos with full-screen zoom, EXIF, and editing."
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = palette.textSecondary,
@@ -306,24 +371,39 @@ fun GalleryScreen(
                                     if (isPermDenied) {
                                         PermissionHelper.openAppSettings(context)
                                     } else {
-                                        PermissionHelper.markLaunched(
-                                            context,
-                                            Manifest.permission.WRITE_EXTERNAL_STORAGE
-                                        )
-                                        legacyStorageLauncher.launch(
-                                            Manifest.permission.WRITE_EXTERNAL_STORAGE
-                                        )
+                                        PermissionHelper.markGalleryRequestLaunched(context)
+                                        galleryPermissionLauncher.launch(PermissionHelper.galleryPermissionsForSdk())
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent),
-                                shape = RoundedCornerShape(50)
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.testTag("gallery_permission_cta")
                             ) {
                                 Text(
-                                    text = if (isPermDenied) "Open App Settings" else "Allow Storage",
+                                    text = if (isPermDenied) "Open App Settings" else "Allow Media Access",
                                     color = Color.White
                                 )
                             }
                         }
+                    }
+                }
+            } else if (isLoading && items.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = 96.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(color = palette.primaryAccent)
+                        Text(
+                            text = "Scanning your library…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textSecondary
+                        )
                     }
                 }
             } else if (filteredItems.isEmpty()) {
@@ -349,31 +429,42 @@ fun GalleryScreen(
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(180.dp)
+                                    .height(170.dp)
                                     .clip(RoundedCornerShape(20.dp))
                             )
                             Text(
-                                text = "Your Crystal Studio Awaits",
+                                text = when {
+                                    accessLevel == GalleryAccessLevel.PARTIAL -> "No Selected Media Yet"
+                                    filterTab == 3 -> "No Favorites Yet"
+                                    filterTab == 2 -> "No Videos Found"
+                                    filterTab == 1 -> "No Photos Found"
+                                    else -> "Your Crystal Studio Awaits"
+                                },
                                 style = MaterialTheme.typography.titleLarge,
                                 color = palette.textPrimary,
                                 textAlign = TextAlign.Center
                             )
                             Text(
-                                text = "Snap a photo, record a cinematic video, or import any photo to edit with anime stickers & LUTs.",
+                                text = if (accessLevel == GalleryAccessLevel.PARTIAL) {
+                                    "You granted partial access with no items selected yet. Tap below to select photos or allow full library access."
+                                } else {
+                                    "Capture photos or cinematic videos in LumiCam — your entire accessible media library appears here automatically."
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = palette.textSecondary,
                                 textAlign = TextAlign.Center
                             )
-                            Button(
-                                onClick = {
-                                    photoPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent),
-                                shape = RoundedCornerShape(50)
-                            ) {
-                                Text("Pick a Photo to Edit", color = Color.White)
+                            if (accessLevel == GalleryAccessLevel.PARTIAL) {
+                                Button(
+                                    onClick = {
+                                        PermissionHelper.markGalleryRequestLaunched(context)
+                                        galleryPermissionLauncher.launch(PermissionHelper.galleryPermissionsForSdk())
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent),
+                                    shape = RoundedCornerShape(50)
+                                ) {
+                                    Text("Select Photos & Videos", color = Color.White)
+                                }
                             }
                         }
                     }
@@ -393,6 +484,7 @@ fun GalleryScreen(
                             index = idx,
                             isFavorite = isFav,
                             reduceMotion = settings.reduceMotion,
+                            loadVideoThumb = { viewModel.loadVideoThumbnail(item.uri) },
                             onClick = { viewModel.openMediaViewer(masterIdx) },
                             onToggleFavorite = { viewModel.toggleFavorite(item) },
                             modifier = Modifier.testTag("gallery_tile_$idx")
@@ -423,7 +515,7 @@ fun GalleryScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "✦ Photo deleted",
+                        text = "✦ Media deleted",
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.textPrimary
                     )
@@ -459,7 +551,7 @@ fun GalleryScreen(
                 onDeleteItem = { viewModel.requestDeleteWithUndo(it) },
                 onShareItem = { item ->
                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = if (item.isVideo) "video/mp4" else "image/jpeg"
+                        type = if (item.isVideo) "video/*" else "image/*"
                         putExtra(Intent.EXTRA_STREAM, item.uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
@@ -476,33 +568,34 @@ private fun GalleryGridTile(
     index: Int,
     isFavorite: Boolean,
     reduceMotion: Boolean,
+    loadVideoThumb: suspend () -> Bitmap?,
     onClick: () -> Unit,
     onToggleFavorite: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLiquidGlassPalette.current
+    val context = LocalContext.current
     val density = LocalDensity.current.density
 
-    // Staggered 3D card entrance
     var revealed by remember(item.uri) { mutableStateOf(reduceMotion) }
     LaunchedEffect(item.uri) {
         if (!reduceMotion) {
-            delay((index.coerceAtMost(10) * 40L))
+            delay((index.coerceAtMost(8) * 30L))
             revealed = true
         }
     }
     val enterAlpha by animateFloatAsState(
         targetValue = if (revealed) 1f else 0f,
-        animationSpec = tween(320),
+        animationSpec = tween(260),
         label = "tile_alpha"
     )
     val enterScale by animateFloatAsState(
-        targetValue = if (revealed) 1f else 0.88f,
+        targetValue = if (revealed) 1f else 0.9f,
         animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
         label = "tile_scale"
     )
     val enterRotX by animateFloatAsState(
-        targetValue = if (revealed) 0f else 18f,
+        targetValue = if (revealed) 0f else 14f,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "tile_rotx"
     )
@@ -531,7 +624,11 @@ private fun GalleryGridTile(
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             if (item.isVideo) {
-                VideoThumbImage(uri = item.uri, modifier = Modifier.fillMaxSize())
+                VideoThumbImage(
+                    uriKey = item.uri.toString(),
+                    loadVideoThumb = loadVideoThumb,
+                    modifier = Modifier.fillMaxSize()
+                )
                 LiquidGlassSurface(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -567,15 +664,21 @@ private fun GalleryGridTile(
                         .size(34.dp)
                 )
             } else {
+                val imageRequest = remember(item.uri) {
+                    ImageRequest.Builder(context)
+                        .data(item.uri)
+                        .size(360)
+                        .crossfade(true)
+                        .build()
+                }
                 AsyncImage(
-                    model = item.uri,
+                    model = imageRequest,
                     contentDescription = item.displayName,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
             }
 
-            // Animated favorite heart corner pill
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -599,20 +702,15 @@ private fun GalleryGridTile(
 }
 
 @Composable
-private fun VideoThumbImage(uri: Uri, modifier: Modifier = Modifier) {
-    val context = LocalContext.current
-    val thumb by produceState<Bitmap?>(initialValue = null, uri) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                val retriever = MediaMetadataRetriever()
-                retriever.setDataSource(context, uri)
-                val frame = retriever.getFrameAtTime(0)
-                retriever.release()
-                frame
-            }.getOrNull()
-        }
+private fun VideoThumbImage(
+    uriKey: String,
+    loadVideoThumb: suspend () -> Bitmap?,
+    modifier: Modifier = Modifier
+) {
+    val thumb by produceState<Bitmap?>(initialValue = null, uriKey) {
+        value = loadVideoThumb()
     }
-    if (thumb != null) {
+    if (thumb != null && !thumb!!.isRecycled) {
         Image(
             bitmap = thumb!!.asImageBitmap(),
             contentDescription = "Video thumbnail",
@@ -645,11 +743,9 @@ private fun FullScreenMediaViewer(
     val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { items.size })
     var showExifDialog by remember { mutableStateOf(false) }
 
-    // Swipe-to-dismiss vertical drag state
     val dismissOffsetY = remember { Animatable(0f) }
     val dismissProgress = (abs(dismissOffsetY.value) / 550f).coerceIn(0f, 1f)
 
-    // Smooth entry expansion
     var viewerVisible by remember { mutableStateOf(reduceMotion) }
     LaunchedEffect(Unit) { viewerVisible = true }
     val viewerScale by animateFloatAsState(
@@ -658,7 +754,6 @@ private fun FullScreenMediaViewer(
         label = "viewer_expand"
     )
 
-    // Double-tap heart burst
     var heartPopTrigger by remember { mutableIntStateOf(0) }
     var showHeartPop by remember { mutableStateOf(false) }
     LaunchedEffect(heartPopTrigger) {
@@ -712,6 +807,17 @@ private fun FullScreenMediaViewer(
         ) { page ->
             val item = items[page]
             if (item.isVideo) {
+                val isCurrentPage = pagerState.currentPage == page
+                var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+                DisposableEffect(isCurrentPage) {
+                    val vv = videoViewRef
+                    if (vv != null) {
+                        if (isCurrentPage) vv.start() else if (vv.isPlaying) vv.pause()
+                    }
+                    onDispose {
+                        runCatching { videoViewRef?.stopPlayback() }
+                    }
+                }
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
@@ -719,11 +825,12 @@ private fun FullScreenMediaViewer(
                     AndroidView(
                         factory = { ctx ->
                             VideoView(ctx).apply {
+                                videoViewRef = this
                                 setVideoURI(item.uri)
                                 val ctrl = MediaController(ctx)
                                 ctrl.setAnchorView(this)
                                 setMediaController(ctrl)
-                                start()
+                                if (isCurrentPage) start()
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
@@ -768,7 +875,6 @@ private fun FullScreenMediaViewer(
             }
         }
 
-        // Animated Center Favorite Heart Burst
         AnimatedVisibility(
             visible = showHeartPop,
             enter = scaleIn(spring(dampingRatio = Spring.DampingRatioMediumBouncy)) + fadeIn(),
@@ -783,7 +889,6 @@ private fun FullScreenMediaViewer(
             )
         }
 
-        // Top Bar
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -817,7 +922,6 @@ private fun FullScreenMediaViewer(
             )
         }
 
-        // Bottom Action Bar
         if (currentItem != null) {
             LiquidGlassSurface(
                 modifier = Modifier

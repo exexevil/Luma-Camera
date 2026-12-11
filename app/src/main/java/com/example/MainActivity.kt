@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -32,10 +34,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.model.AnimationProfile
 import com.example.model.AppSection
+import com.example.music.LumiMusicService
 import com.example.ui.components.AnimatedToastPill
 import com.example.ui.components.FloatingGlassBottomNav
 import com.example.ui.screens.CameraHudScreen
 import com.example.ui.screens.GalleryScreen
+import com.example.ui.screens.MusicScreen
 import com.example.ui.screens.PhotoEditorScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.LumiCamTheme
@@ -43,11 +47,24 @@ import com.example.viewmodel.LumiCamViewModel
 import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
+    private val openMusicSignal = mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (intent?.getBooleanExtra(LumiMusicService.EXTRA_OPEN_MUSIC_SECTION, false) == true) {
+            openMusicSignal.intValue++
+        }
         setContent {
-            LumiCamRoot()
+            LumiCamRoot(openMusicSignal = openMusicSignal.intValue)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(LumiMusicService.EXTRA_OPEN_MUSIC_SECTION, false)) {
+            openMusicSignal.intValue++
         }
     }
 }
@@ -55,15 +72,25 @@ class MainActivity : ComponentActivity() {
 private enum class TopPane {
     CAMERA_HOST,
     GALLERY,
+    MUSIC,
     SETTINGS
 }
 
 @Composable
-fun LumiCamRoot(viewModel: LumiCamViewModel = viewModel()) {
+fun LumiCamRoot(
+    openMusicSignal: Int = 0,
+    viewModel: LumiCamViewModel = viewModel()
+) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val hud by viewModel.hudState.collectAsStateWithLifecycle()
     val editState by viewModel.editState.collectAsStateWithLifecycle()
     val viewerIndex by viewModel.viewerStartIndex.collectAsStateWithLifecycle()
+
+    LaunchedEffect(openMusicSignal) {
+        if (openMusicSignal > 0) {
+            viewModel.selectSection(AppSection.MUSIC)
+        }
+    }
 
     LumiCamTheme(
         darkTheme = settings.darkTheme,
@@ -86,6 +113,7 @@ fun LumiCamRoot(viewModel: LumiCamViewModel = viewModel()) {
         val currentPane = when (hud.currentSection) {
             AppSection.CAMERA, AppSection.PRO, AppSection.FILTERS -> TopPane.CAMERA_HOST
             AppSection.GALLERY -> TopPane.GALLERY
+            AppSection.MUSIC -> TopPane.MUSIC
             AppSection.SETTINGS -> TopPane.SETTINGS
         }
 
@@ -128,6 +156,9 @@ fun LumiCamRoot(viewModel: LumiCamViewModel = viewModel()) {
                     }
                     TopPane.GALLERY -> {
                         GalleryScreen(viewModel = viewModel)
+                    }
+                    TopPane.MUSIC -> {
+                        MusicScreen(viewModel = viewModel)
                     }
                     TopPane.SETTINGS -> {
                         SettingsScreen(viewModel = viewModel)

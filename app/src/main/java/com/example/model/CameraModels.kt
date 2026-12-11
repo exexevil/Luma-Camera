@@ -8,6 +8,7 @@ enum class AppSection(val route: String, val label: String) {
     PRO("pro", "Pro Mode"),
     FILTERS("filters", "Filters"),
     GALLERY("gallery", "Gallery"),
+    MUSIC("music", "Music"),
     SETTINGS("settings", "Settings")
 }
 
@@ -455,3 +456,40 @@ val AccentSwatches = listOf(
     Color(0xFFFFB86C), // Peach Sunset
     Color(0xFF60A5FA)  // Sky Prism
 )
+
+data class AudioTrack(
+    val id: Long,
+    val uri: Uri,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val albumId: Long,
+    val albumArtUri: Uri?,
+    val durationMs: Long,
+    val mimeType: String,
+    val dateAddedSec: Long
+)
+
+enum class MusicRepeatMode(val label: String) {
+    OFF("Repeat Off"),
+    ALL("Repeat All"),
+    ONE("Repeat One")
+}
+
+data class MusicPlayerUiState(
+    val tracks: List<AudioTrack> = emptyList(),
+    val isScanning: Boolean = false,
+    val currentTrackIndex: Int = -1,
+    val currentTrackId: Long? = null,
+    val isPlaying: Boolean = false,
+    val currentPositionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val shuffleEnabled: Boolean = false,
+    val repeatMode: MusicRepeatMode = MusicRepeatMode.OFF,
+    val searchQuery: String = "",
+    val controllerConnected: Boolean = false
+) {
+    val currentTrack: AudioTrack?
+        get() = tracks.firstOrNull { it.id == currentTrackId } ?: tracks.getOrNull(currentTrackIndex)
+}
+
