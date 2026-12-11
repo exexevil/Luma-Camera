@@ -1,0 +1,6 @@
+{
+  "name": "LumiCam",
+  "description": "Futuristic Liquid Glass Android camera studio with animated anime mascot, Pro manual controls, live filters, and photo editor.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
