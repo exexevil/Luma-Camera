@@ -111,23 +111,47 @@ fun ProModeDeck(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             LiquidGlassChip(
-                label = if (proState.focusPeakingEnabled) "Peaking ON" else "Peaking",
-                selected = proState.focusPeakingEnabled,
+                label = when {
+                    !capabilities.isLiveAnalysisSupported -> "Peaking (N/A)"
+                    proState.focusPeakingEnabled -> "Peaking ON"
+                    else -> "Peaking"
+                },
+                selected = proState.focusPeakingEnabled && capabilities.isLiveAnalysisSupported,
                 leadingIcon = Icons.Filled.CenterFocusStrong,
-                onClick = { onUpdatePro { it.copy(focusPeakingEnabled = !it.focusPeakingEnabled) } },
+                onClick = {
+                    if (capabilities.isLiveAnalysisSupported) {
+                        onUpdatePro { it.copy(focusPeakingEnabled = !it.focusPeakingEnabled) }
+                    }
+                },
                 testTag = "pro_focus_peaking_chip"
             )
             LiquidGlassChip(
-                label = if (proState.zebraEnabled) "Zebra ON" else "Zebra",
-                selected = proState.zebraEnabled,
+                label = when {
+                    !capabilities.isLiveAnalysisSupported -> "Zebra (N/A)"
+                    proState.zebraEnabled -> "Zebra ON"
+                    else -> "Zebra"
+                },
+                selected = proState.zebraEnabled && capabilities.isLiveAnalysisSupported,
                 leadingIcon = Icons.Filled.Gradient,
-                onClick = { onUpdatePro { it.copy(zebraEnabled = !it.zebraEnabled) } },
+                onClick = {
+                    if (capabilities.isLiveAnalysisSupported) {
+                        onUpdatePro { it.copy(zebraEnabled = !it.zebraEnabled) }
+                    }
+                },
                 testTag = "pro_zebra_chip"
             )
             LiquidGlassChip(
-                label = if (proState.showHistogram) "Histogram ON" else "Histogram",
-                selected = proState.showHistogram,
-                onClick = { onUpdatePro { it.copy(showHistogram = !it.showHistogram) } },
+                label = when {
+                    !capabilities.isLiveAnalysisSupported -> "Histogram (N/A)"
+                    proState.showHistogram -> "Histogram ON"
+                    else -> "Histogram"
+                },
+                selected = proState.showHistogram && capabilities.isLiveAnalysisSupported,
+                onClick = {
+                    if (capabilities.isLiveAnalysisSupported) {
+                        onUpdatePro { it.copy(showHistogram = !it.showHistogram) }
+                    }
+                },
                 testTag = "pro_histogram_chip"
             )
             LiquidGlassChip(

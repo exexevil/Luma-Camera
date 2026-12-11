@@ -1,12 +1,13 @@
 package com.example.ui.screens
 
 import android.Manifest
-import android.content.pm.PackageManager
 import android.graphics.ColorMatrixColorFilter
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -54,13 +55,16 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -91,7 +95,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
@@ -115,6 +118,8 @@ import com.example.ui.components.LiquidGlassBackground
 import com.example.ui.components.LiquidGlassChip
 import com.example.ui.components.LiquidGlassIconButton
 import com.example.ui.components.LiquidGlassSurface
+import com.example.permissions.PermissionHelper
+import com.example.permissions.PermissionStatus
 import com.example.ui.theme.LocalLiquidGlassPalette
 import com.example.viewmodel.LumiCamViewModel
 import kotlinx.coroutines.delay
@@ -146,50 +151,95 @@ fun CameraHudScreen(
     val zebraBmp by viewModel.cameraEngine.zebraBitmap.collectAsStateWithLifecycle()
     val audioAmplitude by viewModel.cameraEngine.audioAmplitude.collectAsStateWithLifecycle()
 
-    var hasCameraPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
-        )
+    var cameraPermStatus by remember {
+        mutableStateOf(PermissionHelper.getStatus(context, Manifest.permission.CAMERA))
     }
-    var hasAudioPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-        )
+    var audioPermStatus by remember {
+        mutableStateOf(PermissionHelper.getStatus(context, Manifest.permission.RECORD_AUDIO))
     }
+    var showAudioDialog by remember { mutableStateOf(false) }
+
+    val hasCameraPermission = cameraPermStatus == PermissionStatus.GRANTED
+    val hasAudioPermission = audioPermStatus == PermissionStatus.GRANTED
+
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        hasCameraPermission = granted
+        val next = PermissionHelper.onPermissionResult(context, Manifest.permission.CAMERA, granted)
+        cameraPermStatus = next
+        if (!granted) {
+            viewModel.onCameraPermissionRevoked()
+            previewViewRef = null
+        }
     }
 
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        hasAudioPermission = granted
+        val next = PermissionHelper.onPermissionResult(context, Manifest.permission.RECORD_AUDIO, granted)
+        audioPermStatus = next
         if (granted) {
+            showAudioDialog = false
             viewModel.onShutterPressed(hasAudioPermission = true, onRequestAudio = {})
         } else {
-            viewModel.startVideoWithoutAudioIfDeclined()
+            showAudioDialog = true
         }
     }
 
+    // Recheck all permissions whenever the app resumes from background or App Settings
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val prevCamGranted = cameraPermStatus == PermissionStatus.GRANTED
+                val updatedCam = PermissionHelper.getStatus(context, Manifest.permission.CAMERA)
+                val updatedAudio = PermissionHelper.getStatus(context, Manifest.permission.RECORD_AUDIO)
+                cameraPermStatus = updatedCam
+                audioPermStatus = updatedAudio
+
+                if (prevCamGranted && updatedCam != PermissionStatus.GRANTED) {
+                    viewModel.onCameraPermissionRevoked()
+                    previewViewRef = null
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Prompt for CAMERA permission on initial launch only if never asked before
     LaunchedEffect(Unit) {
-        if (!hasCameraPermission) {
+        val status = PermissionHelper.getStatus(context, Manifest.permission.CAMERA)
+        cameraPermStatus = status
+        if (status == PermissionStatus.NEEDS_REQUEST &&
+            !PermissionHelper.wasAskedBefore(context, Manifest.permission.CAMERA)
+        ) {
+            PermissionHelper.markLaunched(context, Manifest.permission.CAMERA)
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
     if (!hasCameraPermission) {
         CameraPermissionPrompt(
+            status = cameraPermStatus,
             animeEnabled = settings.animeAnimationsEnabled,
             intensity = settings.animationIntensity,
             profile = settings.animationProfile,
             seasonalTheme = settings.seasonalTheme,
             reduceMotion = settings.reduceMotion,
-            onRequestPermission = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
+            onRequestPermission = {
+                PermissionHelper.clearPermanentlyDeniedForRetry(context, Manifest.permission.CAMERA)
+                PermissionHelper.markLaunched(context, Manifest.permission.CAMERA)
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            },
+            onOpenSettings = {
+                if (!PermissionHelper.openAppSettings(context)) {
+                    viewModel.showToast("Open Android Settings -> Apps -> LumiCam to allow Camera access", isError = true)
+                }
+            },
             modifier = modifier
         )
         return
@@ -211,14 +261,16 @@ fun CameraHudScreen(
         }
     }
 
-    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
-
     DisposableEffect(lifecycleOwner, previewViewRef) {
         val pv = previewViewRef
-        if (pv != null) {
+        if (pv != null && hasCameraPermission) {
             viewModel.attachCamera(pv, lifecycleOwner)
         }
-        onDispose { }
+        onDispose {
+            if (pv != null) {
+                viewModel.detachCamera(pv)
+            }
+        }
     }
 
     Box(
@@ -444,7 +496,7 @@ fun CameraHudScreen(
             }
         }
 
-        // 9. Error Banner if device camera unavailable
+        // 9. Error Banner with Recovery Retry if device camera unavailable
         if (cameraError != null) {
             LiquidGlassSurface(
                 modifier = Modifier
@@ -454,12 +506,25 @@ fun CameraHudScreen(
                 elevated = true,
                 contentPadding = PaddingValues(20.dp)
             ) {
-                Text(
-                    text = cameraError ?: "",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = palette.textPrimary,
-                    textAlign = TextAlign.Center
-                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = cameraError ?: "",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = palette.textPrimary,
+                        textAlign = TextAlign.Center
+                    )
+                    Button(
+                        onClick = { viewModel.retryCamera() },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent),
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.testTag("retry_camera_button")
+                    ) {
+                        Text("Retry Camera", color = Color.White)
+                    }
+                }
             }
         }
 
@@ -791,7 +856,26 @@ fun CameraHudScreen(
                     onClick = {
                         viewModel.onShutterPressed(
                             hasAudioPermission = hasAudioPermission,
-                            onRequestAudio = { audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+                            onRequestAudio = {
+                                val currentAudioStatus = PermissionHelper.getStatus(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                )
+                                audioPermStatus = currentAudioStatus
+                                when (currentAudioStatus) {
+                                    PermissionStatus.GRANTED -> {
+                                        viewModel.onShutterPressed(hasAudioPermission = true, onRequestAudio = {})
+                                    }
+                                    PermissionStatus.NEEDS_REQUEST -> {
+                                        PermissionHelper.markLaunched(context, Manifest.permission.RECORD_AUDIO)
+                                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                    PermissionStatus.SHOULD_SHOW_RATIONALE,
+                                    PermissionStatus.PERMANENTLY_DENIED -> {
+                                        showAudioDialog = true
+                                    }
+                                }
+                            }
                         )
                     }
                 )
@@ -814,6 +898,52 @@ fun CameraHudScreen(
             profile = settings.animationProfile,
             seasonalTheme = settings.seasonalTheme,
             reduceMotion = settings.reduceMotion
+        )
+    }
+
+    if (showAudioDialog) {
+        val isPermDenied = audioPermStatus == PermissionStatus.PERMANENTLY_DENIED
+        AlertDialog(
+            onDismissRequest = { showAudioDialog = false },
+            title = {
+                Text(
+                    text = if (isPermDenied) "Microphone Disabled in Settings" else "Microphone Access for Video"
+                )
+            },
+            text = {
+                Text(
+                    text = if (isPermDenied) {
+                        "Microphone permission was permanently denied. Open App Settings to allow audio recording, or continue recording silent video."
+                    } else {
+                        "LumiCam uses your microphone only while recording Video or Slow-Motion clips so your videos include sound."
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showAudioDialog = false
+                        if (isPermDenied) {
+                            PermissionHelper.openAppSettings(context)
+                        } else {
+                            PermissionHelper.markLaunched(context, Manifest.permission.RECORD_AUDIO)
+                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                ) {
+                    Text(if (isPermDenied) "Open Settings" else "Allow Microphone")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showAudioDialog = false
+                        viewModel.startVideoWithoutAudioIfDeclined()
+                    }
+                ) {
+                    Text("Record Without Audio")
+                }
+            }
         )
     }
 }
@@ -907,15 +1037,20 @@ private fun AspectMaskAndGridOverlay(
 
 @Composable
 private fun CameraPermissionPrompt(
+    status: PermissionStatus,
     animeEnabled: Boolean,
     intensity: com.example.model.AnimationIntensity,
     profile: com.example.model.AnimationProfile,
     seasonalTheme: com.example.model.SeasonalTheme,
     reduceMotion: Boolean,
     onRequestPermission: () -> Unit,
+    onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLiquidGlassPalette.current
+    val isPermanentlyDenied = status == PermissionStatus.PERMANENTLY_DENIED
+    val isRationale = status == PermissionStatus.SHOULD_SHOW_RATIONALE
+
     LiquidGlassBackground(
         modifier = modifier,
         seasonalTheme = seasonalTheme,
@@ -965,29 +1100,68 @@ private fun CameraPermissionPrompt(
                     )
                 }
                 Text(
-                    text = "Enable Camera Access",
+                    text = when {
+                        isPermanentlyDenied -> "Camera Permission Disabled"
+                        isRationale -> "Why LumiCam Needs Camera"
+                        else -> "Enable Camera Access"
+                    },
                     style = MaterialTheme.typography.headlineMedium,
                     color = palette.textPrimary,
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "LumiCam needs your camera permission to launch the live crystal viewfinder, Pro controls, and filters.",
+                    text = when {
+                        isPermanentlyDenied ->
+                            "Camera access was permanently denied. Please open Android App Settings, enable Camera permission for LumiCam, and return to the app."
+                        isRationale ->
+                            "Without Camera permission, LumiCam cannot show the live viewfinder, capture photos, or run Pro controls. Grant Camera access to continue."
+                        else ->
+                            "LumiCam needs your camera permission to launch the live crystal viewfinder, Pro controls, and filters."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.textSecondary,
                     textAlign = TextAlign.Center
                 )
-                Button(
-                    onClick = onRequestPermission,
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent),
-                    shape = RoundedCornerShape(50),
-                    modifier = Modifier.testTag("grant_camera_permission_button")
-                ) {
-                    Text(
-                        text = "Allow Camera",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = Color.White,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                    )
+
+                if (isPermanentlyDenied) {
+                    Button(
+                        onClick = onOpenSettings,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent),
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.testTag("open_camera_settings_button")
+                    ) {
+                        Text(
+                            text = "Open App Settings",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onRequestPermission,
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.testTag("grant_camera_permission_button")
+                    ) {
+                        Text(
+                            text = "Request Again",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.textPrimary
+                        )
+                    }
+                } else {
+                    Button(
+                        onClick = onRequestPermission,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent),
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.testTag("grant_camera_permission_button")
+                    ) {
+                        Text(
+                            text = "Allow Camera",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
         }

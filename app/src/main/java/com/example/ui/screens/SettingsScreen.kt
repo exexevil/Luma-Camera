@@ -1,9 +1,18 @@
 package com.example.ui.screens
 
 import android.Manifest
-import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -51,7 +60,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.AccentSwatches
 import com.example.model.AnimationIntensity
@@ -69,6 +77,8 @@ import com.example.ui.components.LiquidGlassBackground
 import com.example.ui.components.LiquidGlassChip
 import com.example.ui.components.LiquidGlassSurface
 import com.example.ui.components.LiquidGlassSwitch
+import com.example.permissions.PermissionHelper
+import com.example.permissions.PermissionStatus
 import com.example.ui.theme.LocalLiquidGlassPalette
 import com.example.viewmodel.LumiCamViewModel
 
@@ -78,17 +88,46 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val palette = LocalLiquidGlassPalette.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val capabilities by viewModel.cameraEngine.capabilities.collectAsStateWithLifecycle()
 
+    var locationPermStatus by remember {
+        mutableStateOf(PermissionHelper.getStatus(context, Manifest.permission.ACCESS_COARSE_LOCATION))
+    }
+    var showLocationDialog by remember { mutableStateOf(false) }
+
     val locationLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        val next = PermissionHelper.onPermissionResult(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            granted
+        )
+        locationPermStatus = next
         viewModel.updateSettings { it.copy(saveLocationEnabled = granted) }
         if (!granted) {
-            viewModel.showToast("Location permission declined", isError = true)
+            showLocationDialog = true
         }
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val updated = PermissionHelper.getStatus(
+                    context,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+                locationPermStatus = updated
+                if (updated != PermissionStatus.GRANTED && settings.saveLocationEnabled) {
+                    viewModel.updateSettings { it.copy(saveLocationEnabled = false) }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LiquidGlassBackground(
@@ -357,14 +396,26 @@ fun SettingsScreen(
                     checked = settings.saveLocationEnabled,
                     onCheckedChange = { enable ->
                         if (enable) {
-                            val granted = ContextCompat.checkSelfPermission(
+                            val status = PermissionHelper.getStatus(
                                 context,
                                 Manifest.permission.ACCESS_COARSE_LOCATION
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (granted) {
-                                viewModel.updateSettings { it.copy(saveLocationEnabled = true) }
-                            } else {
-                                locationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                            )
+                            locationPermStatus = status
+                            when (status) {
+                                PermissionStatus.GRANTED -> {
+                                    viewModel.updateSettings { it.copy(saveLocationEnabled = true) }
+                                }
+                                PermissionStatus.NEEDS_REQUEST -> {
+                                    PermissionHelper.markLaunched(
+                                        context,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION
+                                    )
+                                    locationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                                }
+                                PermissionStatus.SHOULD_SHOW_RATIONALE,
+                                PermissionStatus.PERMANENTLY_DENIED -> {
+                                    showLocationDialog = true
+                                }
                             }
                         } else {
                             viewModel.updateSettings { it.copy(saveLocationEnabled = false) }
@@ -442,7 +493,11 @@ fun SettingsScreen(
 
                 SettingsToggleRow(
                     title = "Video Stabilization",
-                    subtitle = "Electronic & optical preview/video smoothing",
+                    subtitle = if (capabilities.isStabilizationSupported) {
+                        "Electronic & optical video smoothing when supported"
+                    } else {
+                        "Hardware stabilization unavailable on active camera lens"
+                    },
                     icon = Icons.Filled.Videocam,
                     checked = settings.videoStabilizationEnabled,
                     onCheckedChange = { v ->
@@ -495,6 +550,50 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showLocationDialog) {
+        val isPermDenied = locationPermStatus == PermissionStatus.PERMANENTLY_DENIED
+        AlertDialog(
+            onDismissRequest = { showLocationDialog = false },
+            title = {
+                Text(
+                    text = if (isPermDenied) "Location Permission Disabled" else "Save Approximate Location"
+                )
+            },
+            text = {
+                Text(
+                    text = if (isPermDenied) {
+                        "Location access was permanently denied. Open App Settings to allow coarse location if you want photo EXIF geotags."
+                    } else {
+                        "LumiCam uses approximate location only to embed city-level EXIF tags into photos when this toggle is enabled."
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showLocationDialog = false
+                        if (isPermDenied) {
+                            PermissionHelper.openAppSettings(context)
+                        } else {
+                            PermissionHelper.markLaunched(
+                                context,
+                                Manifest.permission.ACCESS_COARSE_LOCATION
+                            )
+                            locationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                        }
+                    }
+                ) {
+                    Text(if (isPermDenied) "Open Settings" else "Allow Location")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLocationDialog = false }) {
+                    Text("Not Now")
+                }
+            }
+        )
     }
 }
 

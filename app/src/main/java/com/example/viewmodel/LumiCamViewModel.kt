@@ -148,6 +148,12 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
         cameraEngine.onPreviewTapNormalized = { nx, ny, vx, vy ->
             onPreviewTap(Offset(nx, ny), vx, vy)
         }
+        cameraEngine.onWarningMessage = { msg ->
+            showToast(msg, isError = false)
+        }
+        cameraEngine.onLensFallback = { actualUseBack ->
+            _hudState.update { it.copy(useBackCamera = actualUseBack) }
+        }
         scheduleSleepyCheck()
     }
 
@@ -190,6 +196,15 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
         _hudState.update { it.copy(eyeLookNormalized = normalizedOffset) }
     }
 
+    private fun computeNeedsAnalysis(): Boolean {
+        val hud = _hudState.value
+        val pro = _proState.value
+        val isVideoFamily = hud.captureMode == CaptureMode.VIDEO || hud.captureMode == CaptureMode.SLOW_MOTION
+        return !isVideoFamily &&
+            hud.currentSection == AppSection.PRO &&
+            (pro.showHistogram || pro.focusPeakingEnabled || pro.zebraEnabled)
+    }
+
     fun selectSection(section: AppSection) {
         wakeUpMascot()
         val prev = _hudState.value.currentSection
@@ -206,6 +221,10 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         updateAnalyzerFlags()
+        val isCameraHost = section == AppSection.CAMERA || section == AppSection.PRO || section == AppSection.FILTERS
+        if (isCameraHost && computeNeedsAnalysis() != cameraEngine.isImageAnalysisActive()) {
+            rebindCamera()
+        }
         if (section == AppSection.GALLERY) {
             refreshGallery()
         }
@@ -222,9 +241,30 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
             aspectRatio = hud.aspectRatio,
             flashMode = hud.flashMode,
             settings = settings.value,
-            proState = _proState.value
+            proState = _proState.value,
+            needsAnalysis = computeNeedsAnalysis()
         )
         updateAnalyzerFlags()
+    }
+
+    fun detachCamera(previewView: PreviewView) {
+        cameraEngine.detachPreviewView(previewView)
+    }
+
+    fun onCameraPermissionRevoked() {
+        timerJob?.cancel()
+        recordingTimerJob?.cancel()
+        _hudState.update {
+            it.copy(
+                isRecording = false,
+                isRecordingPaused = false,
+                recordingElapsedSec = 0,
+                countdownSeconds = null,
+                isCapturingPhoto = false,
+                mascotMood = MascotMood.NEED_PERMISSION
+            )
+        }
+        cameraEngine.releaseCamera()
     }
 
     fun rebindCamera() {
@@ -236,9 +276,14 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
             aspectRatio = hud.aspectRatio,
             flashMode = hud.flashMode,
             settings = settings.value,
-            proState = _proState.value
+            proState = _proState.value,
+            needsAnalysis = computeNeedsAnalysis()
         )
         updateAnalyzerFlags()
+    }
+
+    fun retryCamera() {
+        rebindCamera()
     }
 
     private fun updateAnalyzerFlags() {
@@ -268,8 +313,18 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
     fun toggleCameraLens() {
         wakeUpMascot()
         if (_hudState.value.isRecording) return
+        val nextUseBack = !_hudState.value.useBackCamera
+        val caps = cameraEngine.capabilities.value
+        if (nextUseBack && !caps.hasBackCamera) {
+            showToast("Rear camera is not available on this device", isError = true)
+            return
+        }
+        if (!nextUseBack && !caps.hasFrontCamera) {
+            showToast("Front camera is not available on this device", isError = true)
+            return
+        }
         soundHaptics.playTick(settings.value.hapticFeedbackEnabled)
-        _hudState.update { it.copy(useBackCamera = !it.useBackCamera) }
+        _hudState.update { it.copy(useBackCamera = nextUseBack) }
         setTemporaryMood(MascotMood.SURPRISED, 1400L)
         rebindCamera()
     }
@@ -574,9 +629,14 @@ class LumiCamViewModel(application: Application) : AndroidViewModel(application)
     // Pro Controls
     fun updateProState(transform: (ProManualState) -> ProManualState) {
         wakeUpMascot()
+        val prevNeedsAnalysis = computeNeedsAnalysis()
         _proState.update(transform)
         cameraEngine.applyProControls(_proState.value)
         updateAnalyzerFlags()
+        val nextNeedsAnalysis = computeNeedsAnalysis()
+        if (nextNeedsAnalysis != prevNeedsAnalysis && nextNeedsAnalysis != cameraEngine.isImageAnalysisActive()) {
+            rebindCamera()
+        }
     }
 
     // Creative / Filters

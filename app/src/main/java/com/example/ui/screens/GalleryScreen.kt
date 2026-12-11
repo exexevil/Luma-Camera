@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
@@ -10,6 +11,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -108,6 +113,8 @@ import com.example.ui.components.LiquidGlassBackground
 import com.example.ui.components.LiquidGlassChip
 import com.example.ui.components.LiquidGlassIconButton
 import com.example.ui.components.LiquidGlassSurface
+import com.example.permissions.PermissionHelper
+import com.example.permissions.PermissionStatus
 import com.example.ui.theme.LocalLiquidGlassPalette
 import com.example.viewmodel.LumiCamViewModel
 import kotlinx.coroutines.Dispatchers
@@ -139,6 +146,46 @@ fun GalleryScreen(
             3 -> items.filter { favoriteUris.contains(it.uri.toString()) }
             else -> items
         }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var legacyStorageStatus by remember {
+        mutableStateOf(
+            if (PermissionHelper.requiresLegacyStoragePermission()) {
+                PermissionHelper.getStatus(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            } else {
+                PermissionStatus.GRANTED
+            }
+        )
+    }
+
+    val legacyStorageLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        legacyStorageStatus = PermissionHelper.onPermissionResult(
+            context,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            granted
+        )
+        if (granted) {
+            viewModel.refreshGallery()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (PermissionHelper.requiresLegacyStoragePermission()) {
+                    legacyStorageStatus = PermissionHelper.getStatus(
+                        context,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    )
+                }
+                viewModel.refreshGallery()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -218,7 +265,68 @@ fun GalleryScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            if (filteredItems.isEmpty()) {
+            if (PermissionHelper.requiresLegacyStoragePermission() &&
+                legacyStorageStatus != PermissionStatus.GRANTED
+            ) {
+                val isPermDenied = legacyStorageStatus == PermissionStatus.PERMANENTLY_DENIED
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = 96.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    LiquidGlassSurface(
+                        shape = RoundedCornerShape(28.dp),
+                        elevated = true,
+                        reduceMotion = settings.reduceMotion,
+                        contentPadding = PaddingValues(22.dp)
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = if (isPermDenied) "Storage Access Disabled" else "Enable Gallery Storage",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = palette.textPrimary,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                text = if (isPermDenied) {
+                                    "Storage permission was permanently denied. Open App Settings to allow LumiCam to load saved photos and videos."
+                                } else {
+                                    "On Android 9 and earlier, LumiCam needs storage permission to save and display your Crystal Gallery."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textSecondary,
+                                textAlign = TextAlign.Center
+                            )
+                            Button(
+                                onClick = {
+                                    if (isPermDenied) {
+                                        PermissionHelper.openAppSettings(context)
+                                    } else {
+                                        PermissionHelper.markLaunched(
+                                            context,
+                                            Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                        )
+                                        legacyStorageLauncher.launch(
+                                            Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                        )
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.primaryAccent),
+                                shape = RoundedCornerShape(50)
+                            ) {
+                                Text(
+                                    text = if (isPermDenied) "Open App Settings" else "Allow Storage",
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    }
+                }
+            } else if (filteredItems.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()

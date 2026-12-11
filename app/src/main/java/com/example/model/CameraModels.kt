@@ -208,6 +208,8 @@ data class CameraCapabilities(
     val minFocusDistance: Float = 0f,
     val isRawSupported: Boolean = false,
     val isStabilizationSupported: Boolean = false,
+    val isPreviewStabilizationSupported: Boolean = false,
+    val isLiveAnalysisSupported: Boolean = true,
     val supportedVideoResolutions: List<VideoResolutionOption> = listOf(
         VideoResolutionOption.FHD_1080P,
         VideoResolutionOption.HD_720P
