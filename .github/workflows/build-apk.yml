@@ -26,14 +26,9 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK 36.1 and accept licenses
-        shell: bash
-        run: |
-          set +o pipefail
-          yes | sdkmanager --licenses > /dev/null
-          set -o pipefail
-          sdkmanager "platform-tools" "platforms;android-36.1" "build-tools;36.0.0"
+        with:
+          accept-android-sdk-licenses: true
+          packages: platform-tools platforms;android-36.1 build-tools;36.0.0
 
       - name: Set up Gradle and cache
         uses: gradle/actions/setup-gradle@v4
